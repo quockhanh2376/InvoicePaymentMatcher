@@ -1,0 +1,9 @@
+{
+  "name": "invoice-project-root",
+  "private": true,
+  "scripts": {
+    "tauri": "npm --prefix invoice-matcher-tauri run tauri --",
+    "dev": "npm --prefix invoice-matcher-tauri run dev",
+    "build": "npm --prefix invoice-matcher-tauri run build"
+  }
+}

@@ -1,0 +1,303 @@
+use std::{collections::HashSet, fs};
+
+use rfd::FileDialog;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MatchRequest {
+    invoices: Vec<f64>,
+    target: f64,
+    tolerance: f64,
+    currency: String,
+    max_results: usize,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveRequest {
+    default_file_name: String,
+    extension: String,
+    content: String,
+}
+
+#[derive(Debug, Serialize, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct InvoiceMatch {
+    invoice_numbers: Vec<usize>,
+    invoice_amounts: Vec<f64>,
+    total: f64,
+}
+
+#[derive(Debug, Serialize, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct MatchSummary {
+    invoice_count: usize,
+    invoice_total: f64,
+    target: f64,
+    tolerance: f64,
+    currency: String,
+    match_count: usize,
+    max_results: usize,
+    truncated: bool,
+}
+
+#[derive(Debug, Serialize, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct MatchResponse {
+    summary: MatchSummary,
+    matches: Vec<InvoiceMatch>,
+}
+
+#[derive(Debug, Clone)]
+struct InvoiceEntry {
+    original_index: usize,
+    amount_cents: i64,
+}
+
+#[tauri::command]
+fn calculate_matches(request: MatchRequest) -> Result<MatchResponse, String> {
+    calculate_matches_inner(request)
+}
+
+#[tauri::command]
+fn save_export(request: SaveRequest) -> Result<Option<String>, String> {
+    let extension = request
+        .extension
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+
+    if extension.is_empty() {
+        return Err("A file extension is required.".into());
+    }
+
+    let path = FileDialog::new()
+        .set_file_name(&request.default_file_name)
+        .add_filter(extension.to_ascii_uppercase(), &[extension.as_str()])
+        .save_file();
+
+    match path {
+        Some(path) => {
+            fs::write(&path, request.content).map_err(|error| error.to_string())?;
+            Ok(Some(path.to_string_lossy().into_owned()))
+        }
+        None => Ok(None),
+    }
+}
+
+fn calculate_matches_inner(request: MatchRequest) -> Result<MatchResponse, String> {
+    if request.invoices.is_empty() {
+        return Err("At least one invoice amount is required.".into());
+    }
+    if !request.target.is_finite() || request.target <= 0.0 {
+        return Err("Target payment must be greater than zero.".into());
+    }
+    if !request.tolerance.is_finite() || request.tolerance < 0.0 {
+        return Err("Tolerance must be zero or greater.".into());
+    }
+    if request.currency.trim().is_empty() {
+        return Err("Currency code is required.".into());
+    }
+
+    let max_results = request.max_results.clamp(1, 5_000);
+    let target_cents = amount_to_cents(request.target)?;
+    let tolerance_cents = amount_to_cents(request.tolerance)?;
+    let lower_bound = target_cents.saturating_sub(tolerance_cents);
+    let upper_bound = target_cents.saturating_add(tolerance_cents);
+
+    let mut entries = Vec::with_capacity(request.invoices.len());
+    let mut invoice_total_cents = 0_i64;
+
+    for (index, amount) in request.invoices.iter().copied().enumerate() {
+        if !amount.is_finite() || amount <= 0.0 {
+            return Err(format!("Invoice #{} must be greater than zero.", index + 1));
+        }
+
+        let amount_cents = amount_to_cents(amount)?;
+        invoice_total_cents += amount_cents;
+        entries.push(InvoiceEntry {
+            original_index: index + 1,
+            amount_cents,
+        });
+    }
+
+    entries.sort_by(|left, right| right.amount_cents.cmp(&left.amount_cents));
+
+    let mut suffix_remaining = vec![0_i64; entries.len() + 1];
+    for position in (0..entries.len()).rev() {
+        suffix_remaining[position] = suffix_remaining[position + 1] + entries[position].amount_cents;
+    }
+
+    let mut current = Vec::new();
+    let mut matches = Vec::new();
+    let mut seen = HashSet::new();
+    let truncated = search_matches(
+        &entries,
+        &suffix_remaining,
+        0,
+        0,
+        lower_bound,
+        upper_bound,
+        &mut current,
+        &mut matches,
+        &mut seen,
+        max_results,
+    );
+
+    let summary = MatchSummary {
+        invoice_count: request.invoices.len(),
+        invoice_total: cents_to_amount(invoice_total_cents),
+        target: cents_to_amount(target_cents),
+        tolerance: cents_to_amount(tolerance_cents),
+        currency: request.currency.trim().to_ascii_uppercase(),
+        match_count: matches.len(),
+        max_results,
+        truncated,
+    };
+
+    Ok(MatchResponse { summary, matches })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_matches(
+    entries: &[InvoiceEntry],
+    suffix_remaining: &[i64],
+    position: usize,
+    current_sum: i64,
+    lower_bound: i64,
+    upper_bound: i64,
+    current: &mut Vec<usize>,
+    matches: &mut Vec<InvoiceMatch>,
+    seen: &mut HashSet<Vec<usize>>,
+    max_results: usize,
+) -> bool {
+    if matches.len() >= max_results {
+        return true;
+    }
+    if current_sum > upper_bound {
+        return false;
+    }
+    if current_sum + suffix_remaining[position] < lower_bound {
+        return false;
+    }
+
+    if !current.is_empty() && current_sum >= lower_bound && current_sum <= upper_bound {
+        let materialized = materialize_match(entries, current, current_sum);
+        if seen.insert(materialized.invoice_numbers.clone()) {
+            matches.push(materialized);
+            if matches.len() >= max_results {
+                return true;
+            }
+        }
+    }
+
+    if position >= entries.len() {
+        return false;
+    }
+
+    current.push(position);
+    if search_matches(
+        entries,
+        suffix_remaining,
+        position + 1,
+        current_sum + entries[position].amount_cents,
+        lower_bound,
+        upper_bound,
+        current,
+        matches,
+        seen,
+        max_results,
+    ) {
+        current.pop();
+        return true;
+    }
+    current.pop();
+
+    search_matches(
+        entries,
+        suffix_remaining,
+        position + 1,
+        current_sum,
+        lower_bound,
+        upper_bound,
+        current,
+        matches,
+        seen,
+        max_results,
+    )
+}
+
+fn materialize_match(entries: &[InvoiceEntry], current: &[usize], current_sum: i64) -> InvoiceMatch {
+    let mut selected: Vec<&InvoiceEntry> = current.iter().map(|index| &entries[*index]).collect();
+    selected.sort_by_key(|entry| entry.original_index);
+
+    InvoiceMatch {
+        invoice_numbers: selected.iter().map(|entry| entry.original_index).collect(),
+        invoice_amounts: selected
+            .iter()
+            .map(|entry| cents_to_amount(entry.amount_cents))
+            .collect(),
+        total: cents_to_amount(current_sum),
+    }
+}
+
+fn amount_to_cents(value: f64) -> Result<i64, String> {
+    if !value.is_finite() {
+        return Err("Only finite numbers are supported.".into());
+    }
+
+    let scaled = (value * 100.0).round();
+    if scaled > i64::MAX as f64 || scaled < i64::MIN as f64 {
+        return Err("The value is outside the supported range.".into());
+    }
+
+    Ok(scaled as i64)
+}
+
+fn cents_to_amount(value: i64) -> f64 {
+    value as f64 / 100.0
+}
+
+pub fn run() {
+    tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![calculate_matches, save_export])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{calculate_matches_inner, MatchRequest};
+
+    #[test]
+    fn finds_multiple_legacy_matches() {
+        let response = calculate_matches_inner(MatchRequest {
+            invoices: vec![100.0, 200.0, 150.0, 300.0, 250.0],
+            target: 350.0,
+            tolerance: 0.01,
+            currency: "AUD".into(),
+            max_results: 200,
+        })
+        .expect("legacy sample should return matches");
+
+        assert_eq!(response.summary.match_count, 2);
+        assert_eq!(response.matches[0].invoice_numbers, vec![1, 5]);
+        assert_eq!(response.matches[1].invoice_numbers, vec![2, 3]);
+    }
+
+    #[test]
+    fn respects_result_cap() {
+        let response = calculate_matches_inner(MatchRequest {
+            invoices: vec![50.0, 50.0, 50.0, 50.0],
+            target: 100.0,
+            tolerance: 0.01,
+            currency: "AUD".into(),
+            max_results: 2,
+        })
+        .expect("capped results should still succeed");
+
+        assert_eq!(response.summary.match_count, 2);
+        assert!(response.summary.truncated);
+    }
+}

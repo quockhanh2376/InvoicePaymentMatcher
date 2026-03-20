@@ -1,0 +1,17 @@
+[package]
+name = "invoice-matcher-tauri"
+version = "0.1.0"
+description = "Desktop invoice matcher migrated from Python to Tauri v2"
+edition = "2021"
+
+[lib]
+name = "invoice_matcher_tauri_lib"
+crate-type = ["cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+tauri = { version = "2", features = [] }

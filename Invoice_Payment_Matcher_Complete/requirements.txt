@@ -1,0 +1,9 @@
+# Invoice Payment Matcher - Requirements
+# Python 3.8+
+
+# Tkinter is built-in, no external dependencies required
+
+# Optional libraries for future enhancements:
+# openpyxl>=3.1.2      # Excel file support
+# pandas>=2.1.4        # Advanced data processing
+# pillow>=10.2.0       # Image processing
