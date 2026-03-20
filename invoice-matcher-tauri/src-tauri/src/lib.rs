@@ -1,12 +1,19 @@
-use std::{collections::HashSet, fs};
+﻿use std::{collections::HashSet, fs};
 
 use rfd::FileDialog;
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct InvoiceInput {
+    invoice_number: String,
+    amount: f64,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct MatchRequest {
-    invoices: Vec<f64>,
+    invoices: Vec<InvoiceInput>,
     target: f64,
     tolerance: f64,
     currency: String,
@@ -24,7 +31,7 @@ struct SaveRequest {
 #[derive(Debug, Serialize, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct InvoiceMatch {
-    invoice_numbers: Vec<usize>,
+    invoice_numbers: Vec<String>,
     invoice_amounts: Vec<f64>,
     total: f64,
 }
@@ -51,7 +58,8 @@ struct MatchResponse {
 
 #[derive(Debug, Clone)]
 struct InvoiceEntry {
-    original_index: usize,
+    original_order: usize,
+    invoice_number: String,
     amount_cents: i64,
 }
 
@@ -109,15 +117,20 @@ fn calculate_matches_inner(request: MatchRequest) -> Result<MatchResponse, Strin
     let mut entries = Vec::with_capacity(request.invoices.len());
     let mut invoice_total_cents = 0_i64;
 
-    for (index, amount) in request.invoices.iter().copied().enumerate() {
-        if !amount.is_finite() || amount <= 0.0 {
-            return Err(format!("Invoice #{} must be greater than zero.", index + 1));
+    for (index, invoice) in request.invoices.iter().enumerate() {
+        let invoice_number = invoice.invoice_number.trim();
+        if invoice_number.is_empty() {
+            return Err(format!("Invoice row #{} is missing an invoice number.", index + 1));
+        }
+        if !invoice.amount.is_finite() || invoice.amount <= 0.0 {
+            return Err(format!("Invoice row #{} must be greater than zero.", index + 1));
         }
 
-        let amount_cents = amount_to_cents(amount)?;
+        let amount_cents = amount_to_cents(invoice.amount)?;
         invoice_total_cents += amount_cents;
         entries.push(InvoiceEntry {
-            original_index: index + 1,
+            original_order: index,
+            invoice_number: invoice_number.to_string(),
             amount_cents,
         });
     }
@@ -183,9 +196,9 @@ fn search_matches(
     }
 
     if !current.is_empty() && current_sum >= lower_bound && current_sum <= upper_bound {
-        let materialized = materialize_match(entries, current, current_sum);
-        if seen.insert(materialized.invoice_numbers.clone()) {
-            matches.push(materialized);
+        let match_key = build_match_key(entries, current);
+        if seen.insert(match_key) {
+            matches.push(materialize_match(entries, current, current_sum));
             if matches.len() >= max_results {
                 return true;
             }
@@ -228,12 +241,24 @@ fn search_matches(
     )
 }
 
+fn build_match_key(entries: &[InvoiceEntry], current: &[usize]) -> Vec<usize> {
+    let mut selected: Vec<usize> = current
+        .iter()
+        .map(|index| entries[*index].original_order)
+        .collect();
+    selected.sort_unstable();
+    selected
+}
+
 fn materialize_match(entries: &[InvoiceEntry], current: &[usize], current_sum: i64) -> InvoiceMatch {
     let mut selected: Vec<&InvoiceEntry> = current.iter().map(|index| &entries[*index]).collect();
-    selected.sort_by_key(|entry| entry.original_index);
+    selected.sort_by_key(|entry| entry.original_order);
 
     InvoiceMatch {
-        invoice_numbers: selected.iter().map(|entry| entry.original_index).collect(),
+        invoice_numbers: selected
+            .iter()
+            .map(|entry| entry.invoice_number.clone())
+            .collect(),
         invoice_amounts: selected
             .iter()
             .map(|entry| cents_to_amount(entry.amount_cents))
@@ -268,12 +293,33 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{calculate_matches_inner, MatchRequest};
+    use super::{calculate_matches_inner, InvoiceInput, MatchRequest};
 
     #[test]
     fn finds_multiple_legacy_matches() {
         let response = calculate_matches_inner(MatchRequest {
-            invoices: vec![100.0, 200.0, 150.0, 300.0, 250.0],
+            invoices: vec![
+                InvoiceInput {
+                    invoice_number: "1".into(),
+                    amount: 100.0,
+                },
+                InvoiceInput {
+                    invoice_number: "2".into(),
+                    amount: 200.0,
+                },
+                InvoiceInput {
+                    invoice_number: "3".into(),
+                    amount: 150.0,
+                },
+                InvoiceInput {
+                    invoice_number: "4".into(),
+                    amount: 300.0,
+                },
+                InvoiceInput {
+                    invoice_number: "5".into(),
+                    amount: 250.0,
+                },
+            ],
             target: 350.0,
             tolerance: 0.01,
             currency: "AUD".into(),
@@ -282,14 +328,31 @@ mod tests {
         .expect("legacy sample should return matches");
 
         assert_eq!(response.summary.match_count, 2);
-        assert_eq!(response.matches[0].invoice_numbers, vec![1, 5]);
-        assert_eq!(response.matches[1].invoice_numbers, vec![2, 3]);
+        assert_eq!(response.matches[0].invoice_numbers, vec!["1", "5"]);
+        assert_eq!(response.matches[1].invoice_numbers, vec!["2", "3"]);
     }
 
     #[test]
     fn respects_result_cap() {
         let response = calculate_matches_inner(MatchRequest {
-            invoices: vec![50.0, 50.0, 50.0, 50.0],
+            invoices: vec![
+                InvoiceInput {
+                    invoice_number: "A".into(),
+                    amount: 50.0,
+                },
+                InvoiceInput {
+                    invoice_number: "B".into(),
+                    amount: 50.0,
+                },
+                InvoiceInput {
+                    invoice_number: "C".into(),
+                    amount: 50.0,
+                },
+                InvoiceInput {
+                    invoice_number: "D".into(),
+                    amount: 50.0,
+                },
+            ],
             target: 100.0,
             tolerance: 0.01,
             currency: "AUD".into(),

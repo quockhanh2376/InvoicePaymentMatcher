@@ -229,7 +229,7 @@ button {
 .invoice-item {
   width: 100%;
   display: grid;
-  grid-template-columns: 52px 1fr;
+  grid-template-columns: minmax(52px, max-content) minmax(0, 1fr);
   gap: 8px;
   border: 1px solid transparent;
   background: transparent;
@@ -490,7 +490,7 @@ button {
 .result-ledger-item {
   min-width: 0;
   display: grid;
-  grid-template-columns: 44px 10px minmax(0, 1fr);
+  grid-template-columns: minmax(44px, max-content) 10px minmax(0, 1fr);
   align-items: baseline;
   column-gap: 8px;
 }
@@ -619,6 +619,7 @@ button {
     overflow: visible;
   }
 }
+
 
 
 

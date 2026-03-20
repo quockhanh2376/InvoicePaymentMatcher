@@ -18,7 +18,7 @@ export function parsePositiveAmount(value: string): number | null {
 export function parseTolerance(value: string): number | null {
   const normalized = value.replace(/,/g, "").trim();
   if (!normalized) {
-    return 0.01;
+    return 0;
   }
 
   const parsed = Number(normalized);
@@ -26,20 +26,10 @@ export function parseTolerance(value: string): number | null {
 }
 
 export function formatMoney(amount: number, currency: string): string {
-  try {
-    return new Intl.NumberFormat("vi-VN", {
-      style: "currency",
-      currency,
-      currencyDisplay: "code",
-      minimumFractionDigits: 2,
-      maximumFractionDigits: 2,
-    }).format(amount);
-  } catch {
-    return `${amount.toLocaleString("vi-VN", {
-      minimumFractionDigits: 2,
-      maximumFractionDigits: 2,
-    })} ${currency}`;
-  }
+  return `${amount.toLocaleString("en-US", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })} ${normalizeCurrencyCode(currency)}`;
 }
 
 export function buildTextReport(result: MatchResponse, generatedAt: string): string {
@@ -47,37 +37,37 @@ export function buildTextReport(result: MatchResponse, generatedAt: string): str
   const lines: string[] = [
     "INVOICE PAYMENT MATCHER",
     "============================================================",
-    `Thời điểm tạo báo cáo: ${generatedAt}`,
-    `Số lượng hóa đơn: ${summary.invoiceCount}`,
-    `Tổng tiền hóa đơn: ${formatMoney(summary.invoiceTotal, summary.currency)}`,
-    `Số tiền cần khớp: ${formatMoney(summary.target, summary.currency)}`,
-    `Sai số cho phép: ${summary.tolerance.toFixed(2)}`,
-    `Số tổ hợp tìm thấy: ${summary.matchCount}`,
+    `Generated At: ${generatedAt}`,
+    `Invoice Count: ${summary.invoiceCount}`,
+    `Invoice Total: ${formatMoney(summary.invoiceTotal, summary.currency)}`,
+    `Target Amount: ${formatMoney(summary.target, summary.currency)}`,
+    `Tolerance: ${summary.tolerance.toFixed(2)}`,
+    `Matches Found: ${summary.matchCount}`,
     "============================================================",
     "",
   ];
 
   if (summary.truncated) {
     lines.push(
-      `Danh sách kết quả đã được giới hạn ở ${summary.maxResults} tổ hợp để giữ ứng dụng ổn định.`,
+      `The result list has been limited to ${summary.maxResults} matches to keep the app stable.`,
       "",
     );
   }
 
   if (matches.length === 0) {
-    lines.push("Không tìm thấy tổ hợp nào khớp.");
+    lines.push("No matching combinations were found.");
     return lines.join("\n");
   }
 
   matches.forEach((match, index) => {
-    lines.push(`Tổ hợp ${index + 1}`);
-    lines.push(`Số hóa đơn: ${match.invoiceNumbers.join(", ")}`);
+    lines.push(`Match ${index + 1}`);
+    lines.push(`Invoice Numbers: ${match.invoiceNumbers.join(", ")}`);
     lines.push(
-      `Chi tiết số tiền: ${match.invoiceAmounts
+      `Amount Details: ${match.invoiceAmounts
         .map((amount) => formatMoney(amount, summary.currency))
         .join(" + ")}`,
     );
-    lines.push(`Tổng cộng: ${formatMoney(match.total, summary.currency)}`);
+    lines.push(`Total: ${formatMoney(match.total, summary.currency)}`);
     lines.push("----------------------------------------");
   });
 
@@ -88,3 +78,5 @@ export function buildDatedFileName(prefix: string, extension: string): string {
   const date = new Date().toISOString().slice(0, 10);
   return `${prefix}-${date}.${extension}`;
 }
+
+

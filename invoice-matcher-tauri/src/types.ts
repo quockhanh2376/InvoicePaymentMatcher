@@ -1,5 +1,10 @@
+﻿export type InvoiceRecord = {
+  invoiceNumber: string;
+  amount: number;
+};
+
 export type InvoiceMatch = {
-  invoiceNumbers: number[];
+  invoiceNumbers: string[];
   invoiceAmounts: number[];
   total: number;
 };
@@ -16,7 +21,7 @@ export type MatchSummary = {
 };
 
 export type MatchRequest = {
-  invoices: number[];
+  invoices: InvoiceRecord[];
   target: number;
   tolerance: number;
   currency: string;
@@ -35,8 +40,8 @@ export type SaveRequest = {
 };
 
 export type StoredWorkspace = {
-  version: 1;
-  invoices: number[];
+  version: 2;
+  invoices: InvoiceRecord[];
   target: string;
   tolerance: string;
   currency: string;

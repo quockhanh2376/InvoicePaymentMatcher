@@ -1,4 +1,4 @@
-﻿import { useEffect, useRef, useState, useTransition } from "react";
+﻿import { type ChangeEvent, useEffect, useRef, useState, useTransition } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   buildDatedFileName,
@@ -8,19 +8,71 @@ import {
   parsePositiveAmount,
   parseTolerance,
 } from "./reporting";
+import { buildNextManualInvoiceNumber, parseInvoiceCsv } from "./csv-import";
 import { demoWorkspace } from "./sample-data";
-import type { MatchRequest, MatchResponse, SaveRequest, StoredWorkspace } from "./types";
+import type {
+  InvoiceRecord,
+  MatchRequest,
+  MatchResponse,
+  SaveRequest,
+  StoredWorkspace,
+} from "./types";
 
 const STORAGE_KEY = "invoice-matcher-tauri:v1";
 
 const defaultWorkspace: StoredWorkspace = {
-  version: 1,
+  version: 2,
   invoices: [],
   target: "",
-  tolerance: "0.01",
+  tolerance: "",
   currency: "AUD",
-  maxResults: 200,
+  maxResults: 100,
 };
+
+type RawWorkspace = {
+  version?: number;
+  invoices?: unknown;
+  target?: unknown;
+  tolerance?: unknown;
+  currency?: unknown;
+  maxResults?: unknown;
+};
+
+function normalizeInvoiceRecord(value: unknown): InvoiceRecord | null {
+  if (!value || typeof value !== "object") {
+    return null;
+  }
+
+  const candidate = value as Partial<InvoiceRecord>;
+  if (typeof candidate.invoiceNumber !== "string" || !candidate.invoiceNumber.trim()) {
+    return null;
+  }
+  if (
+    typeof candidate.amount !== "number" ||
+    !Number.isFinite(candidate.amount) ||
+    candidate.amount <= 0
+  ) {
+    return null;
+  }
+
+  return {
+    invoiceNumber: candidate.invoiceNumber.trim(),
+    amount: candidate.amount,
+  };
+}
+
+function migrateLegacyInvoices(value: unknown): InvoiceRecord[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+
+  return value
+    .filter((amount): amount is number => typeof amount === "number" && Number.isFinite(amount) && amount > 0)
+    .map((amount, index) => ({
+      invoiceNumber: String(index + 1),
+      amount,
+    }));
+}
 
 function loadWorkspace(): StoredWorkspace {
   if (typeof window === "undefined") {
@@ -33,54 +85,107 @@ function loadWorkspace(): StoredWorkspace {
       return defaultWorkspace;
     }
 
-    const parsed = JSON.parse(raw) as Partial<StoredWorkspace>;
-    if (parsed.version !== 1 || !Array.isArray(parsed.invoices)) {
-      return defaultWorkspace;
+    const parsed = JSON.parse(raw) as RawWorkspace;
+    const target = typeof parsed.target === "string" ? parsed.target : "";
+    const hasSavedInvoices = Array.isArray(parsed.invoices) && parsed.invoices.length > 0;
+    const currency = typeof parsed.currency === "string" ? parsed.currency : "AUD";
+    const legacyDefaultSettings =
+      !hasSavedInvoices &&
+      !target &&
+      currency === "AUD" &&
+      parsed.tolerance === "0.01" &&
+      parsed.maxResults === 200;
+    const tolerance = legacyDefaultSettings
+      ? ""
+      : typeof parsed.tolerance === "string"
+        ? parsed.tolerance
+        : "";
+    const maxResults = legacyDefaultSettings
+      ? 100
+      : typeof parsed.maxResults === "number" && parsed.maxResults > 0
+        ? parsed.maxResults
+        : 100;
+
+    if (parsed.version === 2) {
+      const invoices = Array.isArray(parsed.invoices)
+        ? parsed.invoices
+            .map(normalizeInvoiceRecord)
+            .filter((invoice): invoice is InvoiceRecord => invoice !== null)
+        : [];
+
+      return {
+        version: 2,
+        invoices,
+        target,
+        tolerance,
+        currency,
+        maxResults,
+      };
     }
 
     return {
-      version: 1,
-      invoices: parsed.invoices.filter((value) => Number.isFinite(value) && value > 0),
-      target: typeof parsed.target === "string" ? parsed.target : "",
-      tolerance: typeof parsed.tolerance === "string" ? parsed.tolerance : "0.01",
-      currency: typeof parsed.currency === "string" ? parsed.currency : "AUD",
-      maxResults:
-        typeof parsed.maxResults === "number" && parsed.maxResults > 0
-          ? parsed.maxResults
-          : 200,
+      version: 2,
+      invoices: migrateLegacyInvoices(parsed.invoices),
+      target,
+      tolerance,
+      currency,
+      maxResults,
     };
   } catch {
     return defaultWorkspace;
   }
 }
 
+function formatDisplayInvoiceNumber(invoiceNumber: string): string {
+  const normalized = invoiceNumber.trim();
+  if (!normalized) {
+    return "N/A";
+  }
+  if (normalized.startsWith("#")) {
+    return normalized;
+  }
+  return /^\d+$/.test(normalized) ? `#${normalized}` : normalized;
+}
+
+function formatTimestamp(date: Date): string {
+  return date.toLocaleString("en-US", {
+    year: "numeric",
+    month: "short",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
+
 export default function App() {
   const [workspace, setWorkspace] = useState<StoredWorkspace>(loadWorkspace);
   const [invoiceInput, setInvoiceInput] = useState("");
-  const [selectedInvoiceIndex, setSelectedInvoiceIndex] = useState<number | null>(null);
+  const [selectedInvoiceIndexes, setSelectedInvoiceIndexes] = useState<number[]>([]);
   const [result, setResult] = useState<MatchResponse | null>(null);
   const [generatedAt, setGeneratedAt] = useState("");
-  const [status, setStatus] = useState("Nhập dữ liệu hóa đơn rồi bấm tìm kiếm tổ hợp khớp.");
+  const [status, setStatus] = useState("Enter invoice data, then click Search Matches.");
   const [error, setError] = useState<string | null>(null);
   const [isSearching, setIsSearching] = useState(false);
   const [isPending, startTransition] = useTransition();
   const invoiceScrollRef = useRef<HTMLDivElement | null>(null);
+  const importInputRef = useRef<HTMLInputElement | null>(null);
   const previousInvoiceCountRef = useRef(workspace.invoices.length);
 
-  const totalInvoices = workspace.invoices.reduce((sum, value) => sum + value, 0);
+  const totalInvoices = workspace.invoices.reduce((sum, invoice) => sum + invoice.amount, 0);
   const normalizedCurrency = normalizeCurrencyCode(workspace.currency);
-  const reportPreview = result ? buildTextReport(result, generatedAt || new Date().toLocaleString()) : "";
-  const resultStatus = error ?? (isSearching ? "Đang tính toán... vui lòng đợi..." : status);
+  const reportPreview = result ? buildTextReport(result, generatedAt || formatTimestamp(new Date())) : "";
+  const resultStatus = error ?? (isSearching ? "Calculating... please wait..." : status);
 
   useEffect(() => {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(workspace));
   }, [workspace]);
 
   useEffect(() => {
-    if (selectedInvoiceIndex !== null && selectedInvoiceIndex >= workspace.invoices.length) {
-      setSelectedInvoiceIndex(null);
-    }
-  }, [selectedInvoiceIndex, workspace.invoices.length]);
+    setSelectedInvoiceIndexes((current) =>
+      current.filter((index) => index >= 0 && index < workspace.invoices.length),
+    );
+  }, [workspace.invoices.length]);
 
   useEffect(() => {
     const previousCount = previousInvoiceCountRef.current;
@@ -103,82 +208,131 @@ export default function App() {
   }, [workspace.invoices.length]);
 
   function formatInvoiceAmount(amount: number): string {
-    return `${amount.toLocaleString(undefined, {
-      minimumFractionDigits: 2,
-      maximumFractionDigits: 2,
-    })} ${normalizedCurrency}`;
+    return formatMoney(amount, normalizedCurrency);
   }
 
-  function formatMatchInvoiceNumbers(invoiceNumbers: number[]): string {
-    return invoiceNumbers.join(", ");
+  function formatMatchInvoiceNumbers(invoiceNumbers: string[]): string {
+    return invoiceNumbers.map(formatDisplayInvoiceNumber).join(", ");
+  }
+
+  function toggleInvoiceSelection(index: number) {
+    setSelectedInvoiceIndexes((current) =>
+      current.includes(index)
+        ? current.filter((value) => value !== index)
+        : [...current, index].sort((left, right) => left - right),
+    );
+    setError(null);
   }
 
   function addInvoice() {
     const amount = parsePositiveAmount(invoiceInput);
     if (amount === null) {
-      setError("Vui lòng nhập số tiền hóa đơn hợp lệ, lớn hơn 0.");
+      setError("Please enter a valid invoice amount greater than 0.");
       return;
     }
 
+    const invoiceNumber = buildNextManualInvoiceNumber(workspace.invoices);
+
     setWorkspace((current) => ({
       ...current,
-      invoices: [...current.invoices, amount],
+      invoices: [...current.invoices, { invoiceNumber, amount }],
     }));
-    setSelectedInvoiceIndex(workspace.invoices.length);
+    setSelectedInvoiceIndexes([workspace.invoices.length]);
     setInvoiceInput("");
     setError(null);
-    setStatus(`Đã thêm hóa đơn ${formatInvoiceAmount(amount)}.`);
+    setStatus(`Added invoice ${formatDisplayInvoiceNumber(invoiceNumber)} - ${formatInvoiceAmount(amount)}.`);
+  }
+
+  async function handleImportCsv(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    if (!file) {
+      return;
+    }
+
+    try {
+      const content = await file.text();
+      const imported = parseInvoiceCsv(content);
+
+      setWorkspace((current) => ({
+        ...current,
+        invoices: [...current.invoices, ...imported.invoices],
+      }));
+      setSelectedInvoiceIndexes([]);
+      setResult(null);
+      setGeneratedAt("");
+      setError(null);
+      setStatus(
+        imported.skippedRows > 0
+          ? `Imported ${imported.invoices.length} invoices from ${file.name}; skipped ${imported.skippedRows} invalid row(s).`
+          : `Imported ${imported.invoices.length} invoices from ${file.name}.`,
+      );
+    } catch (importError) {
+      setError(importError instanceof Error ? importError.message : "Could not import the CSV file.");
+    } finally {
+      event.target.value = "";
+    }
+  }
+
+  function openImportDialog() {
+    importInputRef.current?.click();
   }
 
   function deleteSelectedInvoice() {
-    if (selectedInvoiceIndex === null) {
-      setError("Hãy chọn một dòng hóa đơn để xóa.");
+    if (selectedInvoiceIndexes.length === 0) {
+      setError("Select at least one invoice row to delete.");
       return;
     }
 
+    const indexesToDelete = new Set(selectedInvoiceIndexes);
+    const deletedCount = selectedInvoiceIndexes.length;
+
     setWorkspace((current) => ({
       ...current,
-      invoices: current.invoices.filter((_, index) => index !== selectedInvoiceIndex),
+      invoices: current.invoices.filter((_, index) => !indexesToDelete.has(index)),
     }));
-    setSelectedInvoiceIndex(null);
+    setSelectedInvoiceIndexes([]);
     setError(null);
-    setStatus(`Đã xóa hóa đơn #${selectedInvoiceIndex + 1}.`);
+    setStatus(
+      deletedCount === 1
+        ? "Deleted 1 selected invoice."
+        : `Deleted ${deletedCount} selected invoices.`,
+    );
   }
 
   function clearWorkspace() {
     setWorkspace(defaultWorkspace);
     setInvoiceInput("");
-    setSelectedInvoiceIndex(null);
+    setSelectedInvoiceIndexes([]);
     setResult(null);
     setGeneratedAt("");
     setError(null);
-    setStatus("Danh sách hóa đơn đã được làm trống.");
+    setStatus("The invoice list has been cleared.");
   }
 
   function loadDemo() {
     setWorkspace(demoWorkspace);
-    setSelectedInvoiceIndex(null);
+    setSelectedInvoiceIndexes([]);
     setResult(null);
     setGeneratedAt("");
     setError(null);
-    setStatus("Đã nạp dữ liệu mẫu từ ảnh legacy (#24-#44 hiển thị trong ảnh).");
+    setStatus("Loaded sample data from the legacy screenshot (#24-#44 visible in the image).");
   }
 
   async function handleSearch() {
     if (workspace.invoices.length === 0) {
-      setError("Danh sách hóa đơn đang trống.");
+      setError("The invoice list is empty.");
       return;
     }
 
     const target = parsePositiveAmount(workspace.target);
     if (target === null) {
-      setError("Số tiền thanh toán phải là số hợp lệ, lớn hơn 0.");
+      setError("Payment amount must be a valid number greater than 0.");
       return;
     }
 
     const tolerance = parseTolerance(workspace.tolerance);
     if (tolerance === null) {
-      setError("Tolerance phải lớn hơn hoặc bằng 0.");
+      setError("Tolerance must be a valid number greater than or equal to 0.");
       return;
     }
 
@@ -192,11 +346,11 @@ export default function App() {
 
     setIsSearching(true);
     setError(null);
-    setStatus("Đang tính toán... vui lòng đợi...");
+    setStatus("Calculating... please wait...");
 
     try {
       const response = await invoke<MatchResponse>("calculate_matches", { request });
-      const timestamp = new Date().toLocaleString();
+      const timestamp = formatTimestamp(new Date());
 
       startTransition(() => {
         setResult(response);
@@ -204,60 +358,26 @@ export default function App() {
       });
 
       if (response.summary.matchCount === 0) {
-        setStatus("Không tìm thấy tổ hợp nào khớp.");
+        setStatus("No matching combinations were found.");
       } else if (response.summary.truncated) {
         setStatus(
-          `Tìm thấy ${response.summary.matchCount} tổ hợp và đã giới hạn tại ${response.summary.maxResults} kết quả.`,
+          `Found ${response.summary.matchCount} matching combinations, limited to ${response.summary.maxResults} results.`,
         );
       } else {
-        setStatus(`Tìm thấy ${response.summary.matchCount} tổ hợp khớp.`);
+        setStatus(`Found ${response.summary.matchCount} matching combinations.`);
       }
     } catch (commandError) {
       setError(
-        commandError instanceof Error ? commandError.message : "Lệnh Rust gặp lỗi ngoài dự kiến.",
+        commandError instanceof Error ? commandError.message : "The Rust command failed unexpectedly.",
       );
     } finally {
       setIsSearching(false);
     }
   }
 
-  async function saveWorkspaceJson() {
-    if (workspace.invoices.length === 0) {
-      setError("Chưa có dữ liệu hóa đơn để lưu JSON.");
-      return;
-    }
-
-    const request: SaveRequest = {
-      defaultFileName: buildDatedFileName("invoice-workspace", "json"),
-      extension: "json",
-      content: JSON.stringify(
-        {
-          generatedAt: new Date().toISOString(),
-          invoices: workspace.invoices,
-          target: workspace.target,
-          tolerance: workspace.tolerance,
-          currency: normalizedCurrency,
-          maxResults: workspace.maxResults,
-        },
-        null,
-        2,
-      ),
-    };
-
-    try {
-      const savedPath = await invoke<string | null>("save_export", { request });
-      setError(null);
-      setStatus(savedPath ? `Đã lưu file JSON tại ${savedPath}.` : "Đã hủy lưu file JSON.");
-    } catch (commandError) {
-      setError(
-        commandError instanceof Error ? commandError.message : "Không thể lưu file JSON.",
-      );
-    }
-  }
-
   async function exportResultText() {
     if (!result) {
-      setError("Chưa có kết quả đối soát để xuất file TXT.");
+      setError("No match results are available for TXT export.");
       return;
     }
 
@@ -270,10 +390,10 @@ export default function App() {
     try {
       const savedPath = await invoke<string | null>("save_export", { request });
       setError(null);
-      setStatus(savedPath ? `Đã xuất kết quả sang ${savedPath}.` : "Đã hủy xuất file TXT.");
+      setStatus(savedPath ? `Exported results to ${savedPath}.` : "TXT export was cancelled.");
     } catch (commandError) {
       setError(
-        commandError instanceof Error ? commandError.message : "Không thể xuất file kết quả.",
+        commandError instanceof Error ? commandError.message : "Could not export the results file.",
       );
     }
   }
@@ -290,14 +410,14 @@ export default function App() {
       <main className="desktop-layout">
         <section className="tool-panel left-panel">
           <div className="panel-head">
-            <h2>📋 Nhập dữ liệu hóa đơn</h2>
+            <h2>📋 Invoice Input</h2>
             <button className="text-link" type="button" onClick={loadDemo}>
-              Nạp mẫu
+              Load Sample
             </button>
           </div>
 
           <div className="entry-row">
-            <label htmlFor="invoice-amount">Số tiền:</label>
+            <label htmlFor="invoice-amount">Amount:</label>
             <input
               id="invoice-amount"
               value={invoiceInput}
@@ -311,51 +431,70 @@ export default function App() {
               inputMode="decimal"
             />
             <button className="btn btn-add" type="button" onClick={addInvoice}>
-              + Thêm
+              + Add
             </button>
           </div>
 
           <div className="invoice-box">
-            <div ref={invoiceScrollRef} className="invoice-scroll" role="listbox" aria-label="Danh sách hóa đơn">
+            <div
+              ref={invoiceScrollRef}
+              className="invoice-scroll"
+              role="listbox"
+              aria-label="Invoice list"
+              aria-multiselectable="true"
+            >
               {workspace.invoices.length > 0 ? (
-                workspace.invoices.map((invoice, index) => (
-                  <button
-                    className={`invoice-item${selectedInvoiceIndex === index ? " selected" : ""}`}
-                    key={`${invoice}-${index}`}
-                    type="button"
-                    onClick={() => setSelectedInvoiceIndex(index)}
-                  >
-                    <span>#{String(index + 1).padStart(2, "0")} |</span>
-                    <span>{formatInvoiceAmount(invoice)}</span>
-                  </button>
-                ))
+                workspace.invoices.map((invoice, index) => {
+                  const isSelected = selectedInvoiceIndexes.includes(index);
+
+                  return (
+                    <button
+                      className={`invoice-item${isSelected ? " selected" : ""}`}
+                      key={`${invoice.invoiceNumber}-${invoice.amount}-${index}`}
+                      type="button"
+                      aria-selected={isSelected}
+                      onClick={() => toggleInvoiceSelection(index)}
+                    >
+                      <span>{`${formatDisplayInvoiceNumber(invoice.invoiceNumber)} |`}</span>
+                      <span>{formatInvoiceAmount(invoice.amount)}</span>
+                    </button>
+                  );
+                })
               ) : (
-                <div className="invoice-placeholder">Chưa có hóa đơn nào trong danh sách.</div>
+                <div className="invoice-placeholder">No invoices in the list yet.</div>
               )}
             </div>
             <div className="invoice-footer">
               <div className="invoice-divider">--------------------------------</div>
               <div className="invoice-total">
-                <span>TỔNG CỘNG:</span>
+                <span>TOTAL:</span>
                 <strong>{formatInvoiceAmount(totalInvoices)}</strong>
               </div>
             </div>
           </div>
 
+          <input
+            ref={importInputRef}
+            type="file"
+            accept=".csv,text/csv"
+            onChange={handleImportCsv}
+            hidden
+          />
+
           <div className="button-row triple">
             <button className="btn btn-danger" type="button" onClick={deleteSelectedInvoice}>
-              Xóa Dòng
+              Delete Rows
             </button>
             <button className="btn btn-muted" type="button" onClick={clearWorkspace}>
               Reset
             </button>
-            <button className="btn btn-purple" type="button" onClick={saveWorkspaceJson}>
-              Lưu Json
+            <button className="btn btn-purple" type="button" onClick={openImportDialog}>
+              Import CSV
             </button>
           </div>
 
           <div className="payment-box">
-            <div className="payment-label">SỐ TIỀN THANH TOÁN (PAYMENT NEEDED):</div>
+            <div className="payment-label">PAYMENT NEEDED:</div>
             <input
               className="payment-input"
               value={workspace.target}
@@ -367,16 +506,15 @@ export default function App() {
                   handleSearch();
                 }
               }}
-              placeholder="30503.70"
               inputMode="decimal"
             />
           </div>
 
           <details className="advanced-panel">
-            <summary>Tùy chọn nâng cao</summary>
+            <summary>Advanced Options</summary>
             <div className="advanced-grid">
               <label>
-                <span>Tiền tệ</span>
+                <span>Currency</span>
                 <input
                   value={workspace.currency}
                   onChange={(event) =>
@@ -386,7 +524,7 @@ export default function App() {
                 />
               </label>
               <label>
-                <span>Sai số</span>
+                <span>Tolerance</span>
                 <input
                   value={workspace.tolerance}
                   onChange={(event) =>
@@ -396,7 +534,7 @@ export default function App() {
                 />
               </label>
               <label>
-                <span>KQ Tối Đa</span>
+                <span>Max Results</span>
                 <input
                   type="number"
                   min={1}
@@ -416,21 +554,21 @@ export default function App() {
           </details>
 
           <button className="btn btn-search" type="button" disabled={isSearching} onClick={handleSearch}>
-            {isSearching ? "ĐANG TÌM KIẾM..." : "TÌM KIẾM TỔ HỢP KHỚP"}
+            {isSearching ? "SEARCHING..." : "SEARCH MATCHES"}
           </button>
         </section>
 
         <section className="tool-panel right-panel">
           <div className="panel-head">
-            <h2>☑ Kết quả đối soát</h2>
+            <h2>☑ Match Results</h2>
             <div className="panel-meta">
               <div className="invoice-count">
-                <span>Tổng HĐ:</span>
+                <span>Invoices:</span>
                 <strong>{workspace.invoices.length}</strong>
               </div>
               {result ? (
                 <div className="result-summary">
-                  <span>{result.summary.matchCount} tổ hợp</span>
+                  <span>{result.summary.matchCount} matches</span>
                   <strong>{formatMoney(result.summary.target, result.summary.currency)}</strong>
                 </div>
               ) : null}
@@ -440,7 +578,7 @@ export default function App() {
           <div className="result-box">
             <div className={`result-status${error ? " error" : ""}`}>{resultStatus}</div>
             {result && result.matches.length > 0 ? (
-              <div className="result-grid" role="list" aria-label="Danh sách tổ hợp khớp">
+              <div className="result-grid" role="list" aria-label="Matching combinations list">
                 {result.matches.map((match, index) => (
                   <article
                     className="result-card"
@@ -448,15 +586,15 @@ export default function App() {
                     role="listitem"
                   >
                     <div className="result-card-head">
-                      <span className="result-card-title">Tổ hợp {index + 1}</span>
-                      <span className="result-card-head-label">Số HĐ:</span>
+                      <span className="result-card-title">Match {index + 1}</span>
+                      <span className="result-card-head-label">Invoice IDs:</span>
                       <span className="result-card-value result-card-invoices">
                         {formatMatchInvoiceNumbers(match.invoiceNumbers)}
                       </span>
                     </div>
                     <div className="result-card-row">
-                      <span className="result-card-label">Chi tiết tổ hợp:</span>
-                      <div className="result-ledger-grid" role="list" aria-label={`Chi tiết tổ hợp ${index + 1}`}>
+                      <span className="result-card-label">Match Details:</span>
+                      <div className="result-ledger-grid" role="list" aria-label={`Match ${index + 1} details`}>
                         {match.invoiceNumbers.map((invoiceNumber, entryIndex) => (
                           <div
                             className="result-ledger-item"
@@ -464,7 +602,7 @@ export default function App() {
                             role="listitem"
                           >
                             <span className="result-ledger-number">
-                              #{String(invoiceNumber).padStart(2, "0")}
+                              {formatDisplayInvoiceNumber(invoiceNumber)}
                             </span>
                             <span className="result-ledger-separator">|</span>
                             <span className="result-ledger-amount">
@@ -475,7 +613,7 @@ export default function App() {
                       </div>
                     </div>
                     <div className="result-card-total">
-                      <span>Tổng cộng:</span>
+                      <span>Total:</span>
                       <strong>{formatMoney(match.total, result.summary.currency)}</strong>
                     </div>
                   </article>
@@ -484,27 +622,22 @@ export default function App() {
             ) : (
               <div className="result-empty">
                 {result
-                  ? "Không có tổ hợp khớp để hiển thị."
-                  : "Kết quả chi tiết sẽ hiển thị tại đây sau khi chạy đối soát."}
+                  ? "No matching combinations are available to display."
+                  : "Detailed results will appear here after the match search runs."}
               </div>
             )}
           </div>
 
           <button className="btn btn-export" type="button" onClick={exportResultText}>
-            Xuất kết quả sang File (.txt)
+            Export Results (.txt)
           </button>
 
-          {isPending ? <div className="pending-note">Đang làm mới khung kết quả...</div> : null}
+          {isPending ? <div className="pending-note">Refreshing results...</div> : null}
         </section>
       </main>
     </div>
   );
 }
-
-
-
-
-
 
 
 
