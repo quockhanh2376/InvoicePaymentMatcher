@@ -1,0 +1,60 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+jobs:
+  build-windows-release:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: invoice-matcher-tauri/package-lock.json
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: invoice-matcher-tauri/src-tauri -> target
+
+      - name: Install frontend dependencies
+        working-directory: invoice-matcher-tauri
+        run: npm ci
+
+      - name: Build and publish Tauri release
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: invoice-matcher-tauri
+          tagName: ${{ github.ref_name }}
+          releaseName: Invoice Matcher Studio v__VERSION__
+          releaseBody: |
+            Invoice Matcher Studio 1.0.0
+
+            Included in this release:
+            - Windows NSIS installer
+            - Embedded WebView2 offline installer for machines without WebView2
+            - English desktop UI with CSV import support
+            - Rust matching engine and TXT export
+
+            Installer behavior:
+            - Default install mode is current-user
+            - The installed app runs without administrator rights
+          releaseDraft: false
+          prerelease: false
+          uploadUpdaterJson: false

@@ -1,15 +1,24 @@
 # Invoice Matcher Studio
 
-This workspace prepares the legacy `invoice_matcher_gui.py` tool for a Tauri v2 migration.
+Invoice Matcher Studio is the Tauri v2 desktop rebuild of the legacy `invoice_matcher_gui.py` tool.
 
-## What is ready
+## Release 1.0.0 status
 
-- Tauri v2 desktop shell with a Vite + React + TypeScript frontend
-- Rust command layer for invoice matching and native file export
-- React desktop UI that preserves the old add/delete/reset/search/export workflow
-- Integer-cent matching logic to avoid float drift from the old Python loops
-- Local workspace persistence for invoices and search settings
-- Rust unit tests for the matching engine
+Version `1.0.0` is prepared for Windows release with these packaging rules:
+
+- NSIS installer bundle only, so the release has one primary Windows setup file.
+- Embedded WebView2 offline installer, so installation does not depend on an existing WebView2 runtime or an internet connection.
+- `currentUser` install mode, so the default installer path does not require administrator rights.
+- Normal app runtime, with no custom elevation hooks or admin-only startup behavior.
+
+## Current feature set
+
+- Manual invoice entry with compact desktop UI
+- CSV import using `invoice number` and `InvoiceAmountDue` columns
+- Multi-select invoice deletion
+- Rust matching engine using integer cents to avoid float drift
+- TXT export with English report formatting
+- Local workspace persistence for invoice batches and search settings
 
 ## Project structure
 
@@ -18,6 +27,7 @@ invoice-matcher-tauri/
 |-- package.json
 |-- src/
 |   |-- App.tsx
+|   |-- csv-import.ts
 |   |-- reporting.ts
 |   |-- sample-data.ts
 |   `-- types.ts
@@ -28,36 +38,23 @@ invoice-matcher-tauri/
     `-- src/lib.rs
 ```
 
-## Legacy to Tauri mapping
+## Local commands
 
-- `invoice_matcher_gui.py` invoice input panel -> React control panel
-- `find_invoice_combinations()` -> Rust `calculate_matches` command
-- text export in Tkinter -> Tauri `save_export` command with native save dialog
-- JSON save/export concept -> JSON export from the React result payload
-
-## Suggested local setup
-
-1. Install Node dependencies:
-   `npm install`
-2. Start the desktop app in development:
-   `npm run tauri dev`
-3. Run a frontend build:
+1. Install frontend dependencies:
+   `npm ci`
+2. Run the desktop app in development:
+   `npm run tauri -- dev`
+3. Build the frontend:
    `npm run build`
-4. Check the Rust backend:
-   `cargo check --manifest-path src-tauri/Cargo.toml`
+4. Build the Windows release bundle:
+   `npm run tauri -- build`
+5. Run Rust tests:
+   `cargo test --manifest-path src-tauri/Cargo.toml`
 
-## Windows prerequisites
-
-Tauri v2 requires:
+## Windows prerequisites for local development
 
 - Microsoft C++ Build Tools with `Desktop development with C++`
-- Microsoft Edge WebView2
-- Rust stable with an MSVC host toolchain
-- Node.js for the Vite frontend
+- Rust stable with the MSVC toolchain
+- Node.js
 
-## Recommended next steps
-
-1. Add CSV/XLSX import so the app can process real invoice batches.
-2. Add invoice identifiers and customer references, not only raw amounts.
-3. Add background progress and cancellation if users search very large batches.
-4. Add signing and installer packaging once branding assets are finalized.
+The release installer itself is configured to carry the WebView2 offline installer, so end users do not need to install WebView2 separately.

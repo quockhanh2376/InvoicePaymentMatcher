@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Invoice Matcher Studio",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "identifier": "com.invoiceproject.matcherstudio",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -28,7 +28,18 @@
   },
   "bundle": {
     "active": true,
+    "targets": ["nsis"],
     "icon": ["icons/icon.ico"],
-    "shortDescription": "Rust and TypeScript desktop app for matching invoice combinations"
+    "shortDescription": "Rust and TypeScript desktop app for matching invoice combinations",
+    "windows": {
+      "allowDowngrades": false,
+      "webviewInstallMode": {
+        "type": "offlineInstaller",
+        "silent": true
+      },
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    }
   }
 }
